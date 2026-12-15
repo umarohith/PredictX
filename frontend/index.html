@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>PredictX — Predictive Maintenance Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; --danger: #ef4444; --warn: #f59e0b; --ok: #10b981; }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 24px; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; border-bottom: 1px solid #334155; padding-bottom: 16px; }
+    h1 { margin: 0; font-size: 1.5rem; letter-spacing: 0.5px; }
+    .badge { padding: 6px 12px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; background: #064e3b; color: #34d399; }
+    .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 24px; }
+    .card { background: var(--card); border-radius: 12px; padding: 18px; border: 1px solid #334155; }
+    .card h3 { margin: 0 0 8px; font-size: 0.85rem; color: var(--muted); text-transform: uppercase; }
+    .metric { font-size: 1.8rem; font-weight: 700; }
+    .charts { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; margin-bottom: 24px; }
+    .bottom { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #334155; }
+    th { color: var(--muted); font-weight: 600; }
+    .pill-crit { background: rgba(239,68,68,0.2); color: #f87171; padding: 3px 8px; border-radius: 6px; font-weight: 600; }
+    .pill-warn { background: rgba(245,158,11,0.2); color: #fbbf24; padding: 3px 8px; border-radius: 6px; font-weight: 600; }
+    .pill-ok { background: rgba(16,185,129,0.2); color: #34d399; padding: 3px 8px; border-radius: 6px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>PredictX — Industrial Predictive Maintenance</h1>
+      <span style="color: var(--muted); font-size: 0.85rem;">Real-Time Telemetry, RUL Estimation & SHAP Explainability</span>
+    </div>
+    <div id="api-status" class="badge">● API Connected</div>
+  </header>
+
+  <div class="grid">
+    <div class="card"><h3>Active Machine</h3><div id="m-id" class="metric">M-101</div></div>
+    <div class="card"><h3>Failure Probability</h3><div id="m-prob" class="metric">0.0%</div></div>
+    <div class="card"><h3>Anomaly Status</h3><div id="m-anom" class="metric" style="color: var(--ok);">NORMAL</div></div>
+    <div class="card"><h3>Turbofan RUL (Unit #1)</h3><div id="m-rul" class="metric" style="color: var(--accent);">-- cycles</div></div>
+  </div>
+
+  <div class="charts">
+    <div class="card">
+      <h3>Live Failure Probability & Torque Telemetry</h3>
+      <canvas id="trendChart" height="110"></canvas>
+    </div>
+    <div class="card">
+      <h3>Top SHAP Root-Cause Drivers (Latest Reading)</h3>
+      <canvas id="shapChart" height="220"></canvas>
+    </div>
+  </div>
+
+  <div class="bottom">
+    <div class="card">
+      <h3>Recent Sensor Telemetry & Predictions</h3>
+      <table>
+        <thead><tr><th>Machine</th><th>RPM</th><th>Torque (Nm)</th><th>Wear (min)</th><th>Fail Prob</th><th>Status</th></tr></thead>
+        <tbody id="telemetry-body"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h3>Maintenance Alerts Log</h3>
+      <table>
+        <thead><tr><th>Time</th><th>Machine</th><th>Severity</th><th>Primary SHAP Driver</th></tr></thead>
+        <tbody id="alerts-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const API = "http://127.0.0.1:8080";
+
+    const trendChart = new Chart(document.getElementById("trendChart"), {
+      type: "line",
+      data: {
+        labels: [],
+        datasets: [
+          { label: "Failure Probability (%)", data: [], borderColor: "#ef4444", backgroundColor: "rgba(239,68,68,0.15)", tension: 0.3, yAxisID: "y" },
+          { label: "Torque (Nm)", data: [], borderColor: "#38bdf8", tension: 0.3, yAxisID: "y1" }
+        ]
+      },
+      options: {
+        responsive: true,
+        scales: {
+          y: { min: 0, max: 100, ticks: { color: "#94a3b8" } },
+          y1: { position: "right", grid: { drawOnChartArea: false }, ticks: { color: "#94a3b8" } },
+          x: { ticks: { color: "#94a3b8" } }
+        }
+      }
+    });
+
+    const shapChart = new Chart(document.getElementById("shapChart"), {
+      type: "bar",
+      data: { labels: [], datasets: [{ label: "SHAP Impact (Log-Odds)", data: [], backgroundColor: [] }] },
+      options: { indexAxis: "y", responsive: true, plugins: { legend: { display: false } } }
+    });
+
+    async function refreshDashboard() {
+      try {
+        const res = await fetch(`${API}/dashboard/history?limit=15`);
+        const data = await res.json();
+        const rows = data.telemetry;
+        if (!rows.length) return;
+
+        const latest = rows[rows.length - 1];
+        document.getElementById("m-id").textContent = latest.machine_id;
+        const probPct = (latest.failure_probability * 100).toFixed(1) + "%";
+        const probEl = document.getElementById("m-prob");
+        probEl.textContent = probPct;
+        probEl.style.color = latest.predicted_failure ? "var(--danger)" : "var(--ok)";
+
+        const anomEl = document.getElementById("m-anom");
+        anomEl.textContent = latest.is_anomaly ? "ANOMALY" : "NORMAL";
+        anomEl.style.color = latest.is_anomaly ? "var(--warn)" : "var(--ok)";
+
+        // Update Trend Chart
+        trendChart.data.labels = rows.map(r => "#" + r.id);
+        trendChart.data.datasets[0].data = rows.map(r => +(r.failure_probability * 100).toFixed(1));
+        trendChart.data.datasets[1].data = rows.map(r => r.torque_nm);
+        trendChart.update("none");
+
+        // Update SHAP Bar Chart
+        const drivers = latest.shap_drivers || [];
+        shapChart.data.labels = drivers.map(d => d.feature);
+        shapChart.data.datasets[0].data = drivers.map(d => d.shap_impact);
+        shapChart.data.datasets[0].backgroundColor = drivers.map(d => d.shap_impact > 0 ? "#ef4444" : "#10b981");
+        shapChart.update("none");
+
+        // Update Telemetry Table
+        document.getElementById("telemetry-body").innerHTML = rows.slice().reverse().slice(0, 6).map(r => {
+          const badge = r.predicted_failure ? '<span class="pill-crit">FAILURE RISK</span>' :
+                        r.is_anomaly ? '<span class="pill-warn">ANOMALY</span>' : '<span class="pill-ok">HEALTHY</span>';
+          return `<tr><td>${r.machine_id}</td><td>${r.rpm.toFixed(0)}</td><td>${r.torque_nm.toFixed(1)}</td><td>${r.tool_wear_min.toFixed(0)}</td><td>${(r.failure_probability*100).toFixed(1)}%</td><td>${badge}</td></tr>`;
+        }).join("");
+
+        // Update Alerts Table
+        document.getElementById("alerts-body").innerHTML = data.alerts.slice(0, 6).map(a => {
+          const cls = a.severity === "CRITICAL" ? "pill-crit" : "pill-warn";
+          return `<tr><td>${a.created_at}</td><td>${a.machine_id}</td><td><span class="${cls}">${a.severity}</span></td><td>${a.root_cause}</td></tr>`;
+        }).join("");
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    window.updateRUL = (rul) => {
+      const el = document.getElementById("m-rul");
+      el.textContent = rul + " cycles";
+      el.style.color = rul < 25 ? "var(--danger)" : (rul < 60 ? "var(--warn)" : "var(--accent)");
+    };
+
+    setInterval(() => { fetch(`${API}/dashboard/rul/1`).then(r => r.json()).then(d => updateRUL(d.estimated_rul_cycles)).catch(()=>{});
+        refreshDashboard(); }, 2000);
+    refreshDashboard();
+  </script>
+</body>
+</html>
